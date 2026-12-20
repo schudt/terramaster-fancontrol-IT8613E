@@ -591,27 +591,40 @@ int get_nvme_temperature(const char *device)
 // Returns temperature in Celsius, or 0 if not available
 int get_cpu_temperature_sysfs()
 {
-    // Try common thermal zone paths
-    const char *thermal_paths[] = {
-        "/sys/class/thermal/thermal_zone0/temp",  // Most common
-        "/sys/class/thermal/thermal_zone1/temp",
-        "/sys/devices/platform/coretemp.0/hwmon/hwmon*/temp1_input",
-        NULL
-    };
-    
-    // First, try thermal_zone paths directly
-    for (int i = 0; thermal_paths[i] != NULL; i++) {
-        FILE *f = fopen(thermal_paths[i], "r");
-        if (f) {
-            int millidegrees;
-            if (fscanf(f, "%d", &millidegrees) == 1) {
+    // Prefer the x86 package thermal zone, found by type. Zone numbering is
+    // not stable: thermal_zone0 is often acpitz (chassis ambient), which
+    // reads ~28°C while the CPU package sits at 100°C.
+    DIR *tz_dir = opendir("/sys/class/thermal");
+    if (tz_dir) {
+        struct dirent *tz_entry;
+        while ((tz_entry = readdir(tz_dir)) != nullptr) {
+            if (strncmp(tz_entry->d_name, "thermal_zone", 12) != 0) continue;
+
+            char type_path[320];
+            snprintf(type_path, sizeof(type_path), "/sys/class/thermal/%s/type", tz_entry->d_name);
+            FILE *tf = fopen(type_path, "r");
+            if (!tf) continue;
+            char type[64] = {0};
+            bool is_cpu_zone = (fgets(type, sizeof(type), tf) && strstr(type, "x86_pkg_temp"));
+            fclose(tf);
+            if (!is_cpu_zone) continue;
+
+            char temp_path[320];
+            snprintf(temp_path, sizeof(temp_path), "/sys/class/thermal/%s/temp", tz_entry->d_name);
+            FILE *f = fopen(temp_path, "r");
+            if (f) {
+                int millidegrees;
+                if (fscanf(f, "%d", &millidegrees) == 1) {
+                    fclose(f);
+                    closedir(tz_dir);
+                    return millidegrees / 1000;
+                }
                 fclose(f);
-                return millidegrees / 1000;
             }
-            fclose(f);
         }
+        closedir(tz_dir);
     }
-    
+
     // Try to find coretemp hwmon
     DIR *hwmon_dir = opendir("/sys/class/hwmon");
     if (hwmon_dir) {
@@ -766,6 +779,10 @@ bool validate_settings()
 #ifndef FANCONTROL_NO_MAIN
 int main(int argc, char *argv[])
 {
+    // Line-buffer stdout even when piped — output is low-volume status lines,
+    // and a fully-buffered static binary shows nothing through a pipe
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     const char *config_path = DEFAULT_CONFIG_PATH;
     std::string drive_list;
     bool generate_config = false;
