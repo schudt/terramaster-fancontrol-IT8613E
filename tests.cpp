@@ -168,6 +168,183 @@ static void test_is_nvme()
     CHECK(!is_nvme("xnvme"));
 }
 
+static void test_parse_bool()
+{
+    CHECK(parse_bool("true", "t", false));
+    CHECK(parse_bool("True", "t", false));
+    CHECK(parse_bool("YES", "t", false));
+    CHECK(parse_bool("on", "t", false));
+    CHECK(parse_bool("1", "t", false));
+    CHECK(!parse_bool("false", "t", true));
+    CHECK(!parse_bool("Off", "t", true));
+    CHECK(!parse_bool("0", "t", true));
+    // Unknown spellings keep the previous value instead of turning it off
+    CHECK(parse_bool("enabled", "t", true));
+    CHECK(!parse_bool("enabled", "t", false));
+    CHECK(parse_bool("", "t", true));
+}
+
+static void test_clean_value()
+{
+    CHECK(clean_value("  80  ") == "80");
+    CHECK(clean_value("80      # ~31% - minimum speed") == "80");
+    CHECK(clean_value("true ; note") == "true");
+    CHECK(clean_value("\"sda, sdb\"") == "sda, sdb");
+    CHECK(clean_value("'sda' # trailing") == "sda");
+    CHECK(clean_value("10.0.0.1:2003") == "10.0.0.1:2003");
+    CHECK(clean_value("# only a comment") == "");
+    CHECK(clean_value("") == "");
+}
+
+static void test_config_bools_and_unknown_keys()
+{
+    const char *path = "/tmp/fancontrol_test_bools.conf";
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (!f) return;
+    fprintf(f,
+            "include_nvme = True   # inline comment\n"
+            "include_hdd = off\n"
+            "respect_standby = maybe\n"   // invalid: keeps previous value
+            "temp_hgih = 80\n"            // typo: warned about, ignored
+            "fan_min = 60      # quiet\n");
+    fclose(f);
+
+    include_nvme = false; include_hdd = true; respect_standby = true;
+    temp_high = 50; fan_min = 80;
+    std::string drive_list;
+
+    CHECK(parse_config_file(path, drive_list));
+    CHECK(include_nvme);
+    CHECK(!include_hdd);
+    CHECK(respect_standby);
+    CHECK(temp_high == 50);
+    CHECK(fan_min == 60);
+
+    remove(path);
+    include_nvme = true; include_hdd = true; fan_min = 80;
+
+    CHECK(!parse_config_file("/nonexistent/fancontrol.conf", drive_list));
+}
+
+static void test_parse_smartctl_temperature()
+{
+    const char *ata =
+        "ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE\n"
+        "  9 Power_On_Hours          0x0032   085   085   000    Old_age   Always       -       11234\n"
+        "190 Airflow_Temperature_Cel 0x0022   068   055   040    Old_age   Always       -       32 (Min/Max 20/45)\n"
+        "194 Temperature_Celsius     0x0022   115   098   000    Old_age   Always       -       35\n";
+    CHECK(parse_smartctl_temperature(ata) == 35); // 194 preferred over 190
+
+    const char *only_190 =
+        "190 Airflow_Temperature_Cel 0x0022   068   055   040    Old_age   Always       -       41 (Min/Max 20/45)\n";
+    CHECK(parse_smartctl_temperature(only_190) == 41);
+
+    // Vendor-specific attribute name, same ID
+    const char *intel =
+        "194 Temperature_Internal    0x0022   100   100   000    Old_age   Always       -       29\n";
+    CHECK(parse_smartctl_temperature(intel) == 29);
+
+    const char *sas =
+        "=== START OF READ SMART DATA SECTION ===\n"
+        "Current Drive Temperature:     38 C\n"
+        "Drive Trip Temperature:        65 C\n";
+    CHECK(parse_smartctl_temperature(sas) == 38);
+
+    CHECK(parse_smartctl_temperature("Device is in STANDBY mode, exit(2)\n") == TEMP_SLEEPING);
+    CHECK(parse_smartctl_temperature("Device is in SLEEP mode, exit(2)\n") == TEMP_SLEEPING);
+    CHECK(parse_smartctl_temperature("sh: 1: smartctl: not found\n") == TEMP_UNAVAILABLE);
+    CHECK(parse_smartctl_temperature("") == TEMP_UNAVAILABLE);
+}
+
+static void write_file(const std::string &path, const char *content)
+{
+    FILE *f = fopen(path.c_str(), "w");
+    if (f) {
+        fputs(content, f);
+        fclose(f);
+    }
+}
+
+static void test_read_hwmon_temp()
+{
+    char tmpl[] = "/tmp/fancontrol_hwmon_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL);
+    if (!root) return;
+    std::string base(root);
+
+    // Current kernels: <device>/hwmonN/temp1_input
+    std::string direct = base + "/direct";
+    mkdir(direct.c_str(), 0755);
+    mkdir((direct + "/hwmon3").c_str(), 0755);
+    write_file(direct + "/hwmon3/temp1_input", "51850\n");
+    CHECK(read_hwmon_temp(direct) == 51);
+
+    // Older layout: <device>/hwmon/hwmonN/temp1_input
+    std::string nested = base + "/nested";
+    mkdir(nested.c_str(), 0755);
+    mkdir((nested + "/hwmon").c_str(), 0755);
+    mkdir((nested + "/hwmon/hwmon1").c_str(), 0755);
+    write_file(nested + "/hwmon/hwmon1/temp1_input", "60900\n");
+    CHECK(read_hwmon_temp(nested) == 60);
+
+    // No hwmon node, or no such directory
+    std::string empty = base + "/empty";
+    mkdir(empty.c_str(), 0755);
+    CHECK(read_hwmon_temp(empty) == TEMP_UNAVAILABLE);
+    CHECK(read_hwmon_temp(base + "/missing") == TEMP_UNAVAILABLE);
+
+    CHECK(read_millidegrees(direct + "/hwmon3/temp1_input") == 51);
+    CHECK(read_millidegrees(base + "/missing") == TEMP_UNAVAILABLE);
+
+    std::string output;
+    run_command("rm -rf '" + base + "'", output);
+}
+
+static void test_run_command()
+{
+    std::string output;
+    CHECK(run_command("echo hello", output));
+    CHECK(output == "hello\n");
+
+    CHECK(run_command("printf 'a\\nb\\n' | head -1", output));
+    CHECK(output == "a\n");
+
+    // A hung command is cut off at the timeout instead of blocking the caller
+    time_t start = time(NULL);
+    CHECK(!run_command("sleep 30", output, 1));
+    CHECK(time(NULL) - start < 5);
+}
+
+static void test_note_sensor_state()
+{
+    std::map<std::string, bool> failed;
+    note_sensor_state(failed, "CPU", true);
+    CHECK(!failed["CPU"]);
+    note_sensor_state(failed, "CPU", false);
+    CHECK(failed["CPU"]);
+    note_sensor_state(failed, "CPU", true);
+    CHECK(!failed["CPU"]);
+}
+
+static void test_generate_sample_config()
+{
+    const char *path = "/tmp/fancontrol_test_generated.conf";
+    remove(path);
+
+    CHECK(generate_sample_config(path, false));
+    CHECK(!generate_sample_config(path, false)); // existing file is protected
+    CHECK(generate_sample_config(path, true));   // unless forced
+
+    // The generated file must parse cleanly with the current parser
+    std::string drive_list;
+    CHECK(parse_config_file(path, drive_list));
+
+    remove(path);
+    CHECK(!generate_sample_config("/nonexistent/dir/fancontrol.conf", false));
+}
+
 int main()
 {
     test_trim();
@@ -178,6 +355,14 @@ int main()
     test_validate_settings();
     test_parse_config_file();
     test_is_nvme();
+    test_parse_bool();
+    test_clean_value();
+    test_config_bools_and_unknown_keys();
+    test_parse_smartctl_temperature();
+    test_read_hwmon_temp();
+    test_run_command();
+    test_note_sensor_state();
+    test_generate_sample_config();
 
     if (failures == 0) {
         printf("All tests passed.\n");

@@ -87,7 +87,7 @@ sudo ./fancontrol --monitor-only
    ```bash
    sudo ./fancontrol --generate-config
    ```
-   This creates `/etc/fancontrol.conf` with default settings.
+   This creates `/etc/fancontrol.conf` with default settings. An existing file is not overwritten unless you add `--force`.
 
 2. Edit the configuration file to your needs:
    ```bash
@@ -144,7 +144,8 @@ Usage:
 
 Configuration:
   --config=<path>       Path to config file (default: /etc/fancontrol.conf)
-  --generate-config     Generate a sample config file and exit
+  --generate-config[=<path>]  Generate a sample config file and exit
+  --force               Let --generate-config overwrite an existing file
 
 Drive Options:
   --drive_list=<list>   Comma-separated list of drive names e.g. 'sda,nvme0n1'
@@ -168,6 +169,18 @@ Other:
 ```
 
 Config file settings are overridden by command line arguments.
+
+## Safety Behaviour
+
+- **No temperature at all** (every sensor unreadable): fans run at `fan_max` and a warning is logged. A single failing sensor is logged once and the remaining sensors keep driving the curve.
+- **Stopping the service** (`systemctl stop`, Ctrl-C): fans are set to full speed, because nothing regulates them afterwards.
+- **CPU spikes**: a rising CPU temperature applies immediately; only the cool-down is smoothed by the rolling average.
+- **Unsupported hardware**: the daemon refuses to start unless it finds an ITE IT86xx/IT87xx Super I/O chip.
+- **Config mistakes**: a `--config` file that cannot be read is an error. Unknown settings and invalid values are reported with a warning; booleans accept `true/false`, `yes/no`, `on/off`, `1/0`.
+- **Slow tools**: `smartctl`, `nvme` and `sensors` calls are cut off after 5 seconds, an unreachable Graphite server after 2 seconds.
+- **Drive changes**: with auto-detection, added or removed drives are picked up on the next cycle.
+
+Do not load the kernel `it87` module alongside this daemon: both would drive the same fan controller registers.
 
 ## Fan Curve
 

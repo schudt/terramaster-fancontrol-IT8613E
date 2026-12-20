@@ -59,13 +59,20 @@ else
     fi
 fi
 
-# Step 4: Copy the service file
-echo "Installing service file to $SERVICE_DEST..."
-if cp "$SERVICE_SOURCE" "$SERVICE_DEST"; then
-    echo "Successfully installed service file."
+# Step 4: Install the service file (don't overwrite a customised one)
+if [[ -f "$SERVICE_DEST" ]] && ! cmp -s "$SERVICE_SOURCE" "$SERVICE_DEST"; then
+    echo "Service file at $SERVICE_DEST differs from the packaged one, keeping it."
+    echo "New service file saved to ${SERVICE_DEST}.new"
+    echo "To adopt it: mv ${SERVICE_DEST}.new $SERVICE_DEST && systemctl daemon-reload"
+    cp "$SERVICE_SOURCE" "${SERVICE_DEST}.new"
 else
-    echo "Failed to install service file. Exiting."
-    exit 1
+    echo "Installing service file to $SERVICE_DEST..."
+    if cp "$SERVICE_SOURCE" "$SERVICE_DEST"; then
+        echo "Successfully installed service file."
+    else
+        echo "Failed to install service file. Exiting."
+        exit 1
+    fi
 fi
 
 # Step 5: Daemon reload
